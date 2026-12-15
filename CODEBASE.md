@@ -182,7 +182,7 @@ Entrypoint ──> CLI/Parser ──> Domain Logic ──> Infra/IO
   fn all_web_hd () -> Vec < & 'static Forum >
   ```
 
-### `src/lang.rs` (Role: general, Lines: 555)
+### `src/lang.rs` (Role: general, Lines: 568)
 - **Responsibility**: Core general logic in src/lang.rs
 - **Imports**: use std :: fmt , use serde :: { Deserialize , Serialize } 
 - **Types & Enums**:
@@ -204,7 +204,7 @@ Entrypoint ──> CLI/Parser ──> Domain Logic ──> Infra/IO
   fn parse_release_langs (name : & str) -> LangSet
   ```
 
-### `src/main.rs` (Role: general, Lines: 1454)
+### `src/main.rs` (Role: general, Lines: 1518)
 - **Responsibility**: Core general logic in src/main.rs
 - **Imports**: use std :: path :: PathBuf , use anyhow :: { Context , Result } , use clap :: { Parser , Subcommand } , use crossterm :: event :: { Event , EventStream , KeyCode , KeyEvent , KeyEventKind , KeyModifiers } , use futures_util :: StreamExt , use tokio :: sync :: mpsc , use crate :: ai :: { CacheEntry , Gemini , LangCache , cache_key , effective_original , plan_batches } , use crate :: app :: { App , Msg , ScanProgress , Screen } , use crate :: config :: Config , use crate :: forums :: { Forum , all_web_hd } , use crate :: model :: { OriginalLang , Thread } , use crate :: quality :: { Quality , analyse , human_size } , use crate :: site :: PageLoad 
 
@@ -228,7 +228,7 @@ Entrypoint ──> CLI/Parser ──> Domain Logic ──> Infra/IO
   fn split_title (title : & str) -> (String , Option < u16 > , String)
   ```
 
-### `src/quality.rs` (Role: general, Lines: 408)
+### `src/quality.rs` (Role: general, Lines: 424)
 - **Responsibility**: Core general logic in src/quality.rs
 - **Imports**: use std :: fmt , use serde :: { Deserialize , Serialize } 
 - **Types & Enums**:
@@ -262,7 +262,7 @@ Entrypoint ──> CLI/Parser ──> Domain Logic ──> Infra/IO
   fn match_thread (query : & str , movie : & str , title : & str) -> Option < MatchResult >
   ```
 
-### `src/site.rs` (Role: general, Lines: 958)
+### `src/site.rs` (Role: general, Lines: 1038)
 - **Responsibility**: Core general logic in src/site.rs
 - **Imports**: use std :: time :: Duration , use anyhow :: { Context , Result , bail } , use futures_util :: StreamExt , use regex :: Regex , use scraper :: { ElementRef , Html , Selector } , use std :: path :: PathBuf , use std :: sync :: LazyLock , use crate :: forums :: Forum , use crate :: lang :: { LangSet , parse_release_langs } , use crate :: model :: { Release , StoredThread , Thread , split_title } , use crate :: quality :: analyse 
 - **Types & Enums**:
@@ -276,9 +276,11 @@ Entrypoint ──> CLI/Parser ──> Domain Logic ──> Infra/IO
   fn forum_page_url (base_url : & str , forum : & Forum , page : u32) -> String
   fn new (base_url : & str , cache_dir : PathBuf , cache_ttl : Duration) -> Result < Self >
   async fn get (& self , url : & str) -> Result < String >
+  async fn get_with_cache (& self , url : & str , use_cache : bool) -> Result < String >
   fn forum_url (& self , forum : & Forum , page : u32) -> String
-  async fn fetch_forum (& self , forum : & 'static Forum , page : u32) -> Result < ForumPage >
+  async fn fetch_forum (& self , forum : & 'static Forum , page : u32 , use_cache : bool ,) -> Result < ForumPage >
   async fn fetch_page (& self , forum : & 'static Forum , page : u32) -> Result < PageLoad >
+  async fn fetch_page_fresh (& self , forum : & 'static Forum , page : u32) -> Result < PageLoad >
   fn clear_page_cache (& self , forum_id : u32)
   async fn fetch_thread (& self , thread : & Thread) -> Result < Thread >
   fn parse_forum (body : & str , forum : & 'static Forum , page : u32) -> Result < ForumPage >

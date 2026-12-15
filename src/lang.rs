@@ -487,6 +487,9 @@ pub fn parse_release_langs(name: &str) -> LangSet {
 
 /// Word-boundary aware case-insensitive containment.
 fn contains_word(haystack: &str, needle: &str) -> bool {
+    if needle.is_empty() {
+        return false;
+    }
     let mut start = 0;
     while let Some(pos) = haystack[start..].find(needle) {
         let abs = start + pos;
@@ -494,19 +497,22 @@ fn contains_word(haystack: &str, needle: &str) -> bool {
             || !haystack[..abs]
                 .chars()
                 .next_back()
-                .map(|c| c.is_alphanumeric())
-                .unwrap_or(false);
+                .is_some_and(char::is_alphanumeric);
         let after = abs + needle.len();
         let after_ok = after >= haystack.len()
             || !haystack[after..]
                 .chars()
                 .next()
-                .map(|c| c.is_alphanumeric())
-                .unwrap_or(false);
+                .is_some_and(char::is_alphanumeric);
         if before_ok && after_ok {
             return true;
         }
-        start = abs + 1;
+        let step = haystack[abs..]
+            .chars()
+            .next()
+            .map(char::len_utf8)
+            .unwrap_or(1);
+        start = abs + step;
         if start >= haystack.len() {
             break;
         }
@@ -551,5 +557,12 @@ mod tests {
     fn long_names_do_not_false_match() {
         assert!(scan_text("Malayalam").contains(&Lang::Malayalam));
         assert!(!scan_text("Chennai Express 1080p").contains(&Lang::Chinese));
+    }
+
+    #[test]
+    fn contains_word_handles_multibyte_needles() {
+        assert!(contains_word("foo 𝒫 bar", "𝒫"));
+        assert!(!contains_word("foo𝒫bar", "𝒫"));
+        assert!(!contains_word("foo", ""));
     }
 }

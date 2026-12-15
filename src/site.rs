@@ -78,13 +78,15 @@ impl Client {
 
     /// Fetch a URL and return the body, using the on-disk cache when fresh.
     pub async fn get(&self, url: &str) -> Result<String> {
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
+        self.get_with_cache(url, true).await
+    }
 
-        // Try the cache first.
-        if self.cache_ttl.as_secs() > 0 {
+    /// Fetch a URL and return the body, optionally bypassing the on-disk cache read.
+    pub async fn get_with_cache(&self, url: &str, use_cache: bool) -> Result<String> {
+        let now = now_secs();
+
+        // Try the cache first unless caller explicitly requested a live fetch.
+        if use_cache && self.cache_ttl.as_secs() > 0 {
             let path = self.cache_path_for(url);
             if let Ok(text) = std::fs::read_to_string(&path)
                 && let Ok(entry) = serde_json::from_str::<HttpCacheEntry>(&text)
@@ -143,24 +145,42 @@ impl Client {
         forum_page_url(&self.base_url, forum, page)
     }
 
-    /// Fetch one page of a forum.
-    pub async fn fetch_forum(&self, forum: &'static Forum, page: u32) -> Result<ForumPage> {
+    /// Fetch one page of a forum, optionally bypassing the HTTP cache read.
+    pub async fn fetch_forum(
+        &self,
+        forum: &'static Forum,
+        page: u32,
+        use_cache: bool,
+    ) -> Result<ForumPage> {
         let url = self.forum_url(forum, page);
-        let body = self.get(&url).await?;
+        let body = self.get_with_cache(&url, use_cache).await?;
         parse_forum(&body, forum, page)
     }
 
-    /// Fetch a forum page and enrich every thread with its releases.
-    ///
-    /// The fully enriched page is cached as one unit on disk indefinitely,
-    /// so reopening a page is instant without waiting for re-scrape.
+    /// Fetch a forum page and enrich every thread with its releases, using the
+    /// on-disk page cache while it is within `cache_ttl`.
     pub async fn fetch_page(&self, forum: &'static Forum, page: u32) -> Result<PageLoad> {
+        self.fetch_page_with_cache(forum, page, true).await
+    }
+
+    /// Fetch a live forum page, bypassing both the page cache and HTTP cache.
+    pub async fn fetch_page_fresh(&self, forum: &'static Forum, page: u32) -> Result<PageLoad> {
+        self.fetch_page_with_cache(forum, page, false).await
+    }
+
+    /// Fetch a forum page and enrich every thread with its releases.
+    async fn fetch_page_with_cache(
+        &self,
+        forum: &'static Forum,
+        page: u32,
+        use_cache: bool,
+    ) -> Result<PageLoad> {
         let now = now_secs();
-        if self.cache_ttl.as_secs() > 0 {
+        if use_cache && self.cache_ttl.as_secs() > 0 {
             let path = self.page_cache_path(forum, page);
             if let Ok(text) = std::fs::read_to_string(&path)
                 && let Ok(entry) = serde_json::from_str::<PageCacheEntry>(&text)
-                && entry.version == PAGE_CACHE_VERSION
+                && is_fresh_page_entry(&entry, now, self.cache_ttl.as_secs(), &self.base_url)
             {
                 let threads: Vec<Thread> = entry
                     .threads
@@ -176,7 +196,7 @@ impl Client {
             }
         }
 
-        let listing = self.fetch_forum(forum, page).await?;
+        let listing = self.fetch_forum(forum, page, use_cache).await?;
         let threads = self.enrich_threads(&listing.threads).await;
 
         if self.cache_ttl.as_secs() > 0 {
@@ -877,6 +897,54 @@ mod tests {
         clear_watermark(test_forum_id);
         assert_eq!(read_watermark(test_forum_id), None);
     }
+
+    #[test]
+    fn decode_entities_handles_multibyte_utf8_near_ampersand() {
+        let input = "& something 𝒫 text &amp; more";
+        assert_eq!(decode_entities(input), "& something 𝒫 text & more");
+    }
+
+    #[test]
+    fn page_cache_entry_respects_ttl_and_domain() {
+        let thread = StoredThread {
+            id: 1,
+            title: "Scene (2026)".to_string(),
+            movie: "Scene".to_string(),
+            year: Some(2026),
+            url: "https://www.1tamilmv.de/index.php?/forums/topic/1-scene/".to_string(),
+            forum_id: 11,
+            author: "a".to_string(),
+            posted: None,
+            replies: 0,
+            views: 0,
+            releases: Vec::new(),
+            original: None,
+        };
+        let entry = PageCacheEntry {
+            version: PAGE_CACHE_VERSION,
+            saved: 1000,
+            total_pages: 10,
+            threads: vec![thread],
+        };
+        assert!(is_fresh_page_entry(
+            &entry,
+            1500,
+            1800,
+            "https://www.1tamilmv.de"
+        ));
+        assert!(!is_fresh_page_entry(
+            &entry,
+            3000,
+            1800,
+            "https://www.1tamilmv.de"
+        ));
+        assert!(!is_fresh_page_entry(
+            &entry,
+            1500,
+            1800,
+            "https://www.1tamilmv.io"
+        ));
+    }
 }
 
 /// A cached HTTP response.
@@ -896,6 +964,18 @@ struct PageCacheEntry {
     saved: u64,
     total_pages: u32,
     threads: Vec<StoredThread>,
+}
+
+/// Verify a cached page is the right schema version, within TTL, and from the active domain.
+fn is_fresh_page_entry(entry: &PageCacheEntry, now: u64, ttl_secs: u64, base_url: &str) -> bool {
+    if entry.version != PAGE_CACHE_VERSION || now.saturating_sub(entry.saved) >= ttl_secs {
+        return false;
+    }
+    let base = base_url.trim_end_matches('/');
+    entry
+        .threads
+        .first()
+        .is_none_or(|t| t.url.starts_with(base))
 }
 
 fn now_secs() -> u64 {

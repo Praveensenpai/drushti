@@ -591,6 +591,52 @@ fn maybe_auto_update(config: &Config) {
         .spawn();
 }
 
+/// How a background forum scan handles cached pages and watermarks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ScanMode {
+    /// Use page cache if fresh; switch to live fetches if newer posts shifted page boundaries.
+    Auto,
+    /// Bypass cache from page 1 onward to check the live board until hitting the watermark.
+    Incremental,
+    /// Clear watermark and page cache, then scan all pages live.
+    Full,
+}
+
+/// Install a panic hook on top of ratatui's hook so background worker panics
+/// restore the terminal and exit instead of leaving the main loop drawing over stdout.
+fn install_tui_panic_hook() {
+    let previous = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        ratatui::restore();
+        previous(info);
+        std::process::exit(1);
+    }));
+}
+
+/// Update `newest_posted` with the newest timestamp on a loaded page.
+fn update_newest_posted(newest_posted: &mut Option<String>, threads: &[Thread]) {
+    for thread in threads {
+        let Some(ref posted) = thread.posted else {
+            continue;
+        };
+        if newest_posted.as_ref().is_none_or(|curr| posted > curr) {
+            *newest_posted = Some(posted.clone());
+        }
+    }
+}
+
+/// Return `(has_newer, hit_watermark)` comparing a page's threads against `watermark`.
+fn evaluate_watermark(threads: &[Thread], watermark: Option<&str>) -> (bool, bool) {
+    let Some(mark) = watermark else {
+        return (false, false);
+    };
+    let has_newer = threads
+        .iter()
+        .any(|t| t.posted.as_deref().is_some_and(|p| p > mark));
+    let hit = !threads.is_empty() && !has_newer;
+    (has_newer, hit)
+}
+
 /// Run the interactive interface.
 async fn run_tui(
     config: Config,
@@ -610,6 +656,7 @@ async fn run_tui(
     // user picks a language. Nothing is fetched until then.
 
     let mut terminal = ratatui::init();
+    install_tui_panic_hook();
     let mut events = EventStream::new();
     let mut ticker = tokio::time::interval(std::time::Duration::from_millis(150));
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -646,9 +693,8 @@ async fn run_tui(
 /// Start a background scan of the selected forum, from the first page to the
 /// last page (or the configured limit). Every page is fully enriched before it
 /// is delivered, so the table never changes its release information after the
-/// fact. When `force_full` is false, it uses the saved watermark to stop scanning
-/// pages once hitting posts already seen.
-fn start_scan(app: &mut App, tx: &mpsc::UnboundedSender<Msg>, force_full: bool) {
+/// fact. In `Auto` / `Incremental` mode, it stops once hitting posts already seen.
+fn start_scan(app: &mut App, tx: &mpsc::UnboundedSender<Msg>, mode: ScanMode) {
     let forum = app.forum();
     let from = app.page_from.max(1);
     let to = app.page_to.map(|last| last.max(from));
@@ -664,104 +710,113 @@ fn start_scan(app: &mut App, tx: &mpsc::UnboundedSender<Msg>, force_full: bool) 
         pages_total: to.map(|last| last.saturating_sub(from) + 1).unwrap_or(0),
         ..ScanProgress::default()
     };
-    app.status = if force_full {
-        format!("full rescanning {}...", forum.title)
-    } else {
-        format!("scanning {}...", forum.title)
+    app.status = match mode {
+        ScanMode::Full => format!("full rescanning {}...", forum.title),
+        ScanMode::Incremental => format!("rescanning {}...", forum.title),
+        ScanMode::Auto => format!("scanning {}...", forum.title),
     };
 
-    if force_full {
+    if mode == ScanMode::Full {
         site::clear_watermark(forum.id);
         app.client.clear_page_cache(forum.id);
     }
 
-    let watermark = if force_full {
-        None
-    } else {
-        site::read_watermark(forum.id)
+    let watermark = (mode != ScanMode::Full)
+        .then(|| site::read_watermark(forum.id))
+        .flatten();
+
+    let ctx = ScanTask {
+        client: app.client.clone(),
+        tx: tx.clone(),
+        forum,
+        scan_id,
+        from,
+        to,
+        watermark,
+        bypass_cache: mode != ScanMode::Auto,
     };
+    tokio::spawn(run_scan_loop(ctx));
+}
 
-    let client = app.client.clone();
-    let tx = tx.clone();
-    tokio::spawn(async move {
-        let mut page = from;
-        let mut limit = to;
-        let mut newest_posted: Option<String> = None;
-        let mut hit_watermark = false;
+struct ScanTask {
+    client: site::Client,
+    tx: mpsc::UnboundedSender<Msg>,
+    forum: &'static Forum,
+    scan_id: u64,
+    from: u32,
+    to: Option<u32>,
+    watermark: Option<String>,
+    bypass_cache: bool,
+}
 
-        loop {
-            match client.fetch_page(forum, page).await {
-                Ok(load) => {
-                    let total = load.total_pages.max(page);
-                    let last = limit.unwrap_or(total).min(total).max(page);
-                    limit = Some(last);
+async fn run_scan_loop(mut task: ScanTask) {
+    let mut page = task.from;
+    let mut limit = task.to;
+    let mut newest_posted: Option<String> = None;
 
-                    // Track newest post timestamp across scanned pages.
-                    for thread in &load.threads {
-                        if let Some(ref posted) = thread.posted {
-                            match &newest_posted {
-                                Some(curr) if posted > curr => newest_posted = Some(posted.clone()),
-                                None => newest_posted = Some(posted.clone()),
-                                _ => {}
-                            }
-                        }
-                    }
+    loop {
+        let fetched = if task.bypass_cache {
+            task.client.fetch_page_fresh(task.forum, page).await
+        } else {
+            task.client.fetch_page(task.forum, page).await
+        };
+        match fetched {
+            Ok(load) => {
+                let total = load.total_pages.max(page);
+                let last = limit.unwrap_or(total).min(total).max(page);
+                limit = Some(last);
 
-                    // Check if all threads on this page are <= watermark.
-                    if let Some(ref mark) = watermark {
-                        let has_newer = load.threads.iter().any(|t| {
-                            t.posted
-                                .as_ref()
-                                .map(|p| p.as_str() > mark.as_str())
-                                .unwrap_or(false)
-                        });
-                        if !load.threads.is_empty() && !has_newer {
-                            hit_watermark = true;
-                        }
-                    }
-
-                    let _ = tx.send(Msg::PageReady {
-                        forum_id: forum.id,
-                        page,
-                        total_pages: load.total_pages,
-                        threads: load.threads,
-                        from_cache: load.from_cache,
-                        scan_id,
-                    });
-
-                    if hit_watermark || page >= last {
-                        break;
-                    }
+                update_newest_posted(&mut newest_posted, &load.threads);
+                let (has_newer, hit_watermark) =
+                    evaluate_watermark(&load.threads, task.watermark.as_deref());
+                if !load.from_cache && has_newer {
+                    // New threads pushed older items onto later pages; bypass stale page caches.
+                    task.bypass_cache = true;
                 }
-                Err(error) => {
-                    let _ = tx.send(Msg::PageFailed {
-                        forum_id: forum.id,
-                        page,
-                        error: error.to_string(),
-                        scan_id,
-                    });
-                    match limit {
-                        Some(last) if page < last => {}
-                        _ => break,
-                    }
+
+                let _ = task.tx.send(Msg::PageReady {
+                    forum_id: task.forum.id,
+                    page,
+                    total_pages: load.total_pages,
+                    threads: load.threads,
+                    from_cache: load.from_cache,
+                    scan_id: task.scan_id,
+                });
+
+                if hit_watermark || page >= last {
+                    break;
                 }
             }
-            page += 1;
+            Err(error) => {
+                let _ = task.tx.send(Msg::PageFailed {
+                    forum_id: task.forum.id,
+                    page,
+                    error: error.to_string(),
+                    scan_id: task.scan_id,
+                });
+                match limit {
+                    Some(last) if page < last => {}
+                    _ => break,
+                }
+            }
         }
-        let _ = tx.send(Msg::ScanFinished {
-            forum_id: forum.id,
-            scan_id,
-            newest_posted,
-        });
+        page += 1;
+    }
+    let _ = task.tx.send(Msg::ScanFinished {
+        forum_id: task.forum.id,
+        scan_id: task.scan_id,
+        newest_posted,
     });
 }
 
 /// Fetch one page in the background without touching the scan.
-fn request_page(app: &mut App, page: u32, tx: &mpsc::UnboundedSender<Msg>) {
+fn request_page(app: &mut App, page: u32, tx: &mpsc::UnboundedSender<Msg>, force_refresh: bool) {
     if page == 0 || page > app.total_pages.max(1) {
         return;
     }
-    if app.pages.contains_key(&page) {
+    if force_refresh {
+        app.pages.remove(&page);
+    } else if app.pages.contains_key(&page) {
         app.show_page(page);
         return;
     }
@@ -772,7 +827,12 @@ fn request_page(app: &mut App, page: u32, tx: &mpsc::UnboundedSender<Msg>) {
     let scan_id = app.scan_id;
     let tx = tx.clone();
     tokio::spawn(async move {
-        match client.fetch_page(forum, page).await {
+        let fetched = if force_refresh {
+            client.fetch_page_fresh(forum, page).await
+        } else {
+            client.fetch_page(forum, page).await
+        };
+        match fetched {
             Ok(load) => {
                 let _ = tx.send(Msg::PageReady {
                     forum_id: forum.id,
@@ -984,37 +1044,26 @@ fn maybe_prefetch_other_forums(app: &App) {
             let mut page = 1u32;
             let mut limit: Option<u32> = None;
             let mut newest_posted: Option<String> = None;
+            let mut bypass_cache = false;
 
             loop {
-                match client.fetch_page(forum, page).await {
+                let fetched = if bypass_cache {
+                    client.fetch_page_fresh(forum, page).await
+                } else {
+                    client.fetch_page(forum, page).await
+                };
+                match fetched {
                     Ok(load) => {
                         let total = load.total_pages.max(page);
                         let last = limit.unwrap_or(total).min(total).max(page);
                         limit = Some(last);
 
-                        for thread in &load.threads {
-                            if let Some(ref posted) = thread.posted {
-                                match &newest_posted {
-                                    Some(curr) if posted > curr => {
-                                        newest_posted = Some(posted.clone())
-                                    }
-                                    None => newest_posted = Some(posted.clone()),
-                                    _ => {}
-                                }
-                            }
+                        update_newest_posted(&mut newest_posted, &load.threads);
+                        let (has_newer, hit_watermark) =
+                            evaluate_watermark(&load.threads, watermark.as_deref());
+                        if !load.from_cache && has_newer {
+                            bypass_cache = true;
                         }
-
-                        let hit_watermark = if let Some(ref mark) = watermark {
-                            let has_newer = load.threads.iter().any(|t| {
-                                t.posted
-                                    .as_ref()
-                                    .map(|p| p.as_str() > mark.as_str())
-                                    .unwrap_or(false)
-                            });
-                            !load.threads.is_empty() && !has_newer
-                        } else {
-                            false
-                        };
 
                         if hit_watermark || page >= last {
                             break;
@@ -1093,7 +1142,7 @@ async fn handle_language_key(app: &mut App, key: KeyEvent, tx: &mpsc::UnboundedS
             app.screen = Screen::Browser;
             let page = app.page.max(1);
             app.page_from = page;
-            start_scan(app, tx, false);
+            start_scan(app, tx, ScanMode::Auto);
         }
         KeyCode::Esc | KeyCode::Char('q') => app.screen = Screen::Browser,
         KeyCode::Char('?') => app.screen = Screen::Help,
@@ -1129,16 +1178,14 @@ async fn handle_browser_key(app: &mut App, key: KeyEvent, tx: &mpsc::UnboundedSe
             app.filter.languages.clear();
         }
         KeyCode::Char('s') => {
-            app.status = "rescanning...".to_string();
-            start_scan(app, tx, false);
+            start_scan(app, tx, ScanMode::Incremental);
         }
         KeyCode::Char('S') => {
-            app.status = "force full rescanning...".to_string();
-            start_scan(app, tx, true);
+            start_scan(app, tx, ScanMode::Full);
         }
         KeyCode::Char('r') => {
             let page = app.page;
-            request_page(app, page, tx);
+            request_page(app, page, tx, true);
         }
         KeyCode::Char('[') => {
             if !app.forums.is_empty() {
@@ -1146,7 +1193,7 @@ async fn handle_browser_key(app: &mut App, key: KeyEvent, tx: &mpsc::UnboundedSe
                 app.page = 1;
                 app.page_from = 1;
                 app.page_to = None;
-                start_scan(app, tx, false);
+                start_scan(app, tx, ScanMode::Auto);
             }
         }
         KeyCode::Char(']') => {
@@ -1155,7 +1202,7 @@ async fn handle_browser_key(app: &mut App, key: KeyEvent, tx: &mpsc::UnboundedSe
                 app.page = 1;
                 app.page_from = 1;
                 app.page_to = None;
-                start_scan(app, tx, false);
+                start_scan(app, tx, ScanMode::Auto);
             }
         }
         KeyCode::Char('g') => app.select_row(0),
@@ -1170,13 +1217,13 @@ async fn handle_browser_key(app: &mut App, key: KeyEvent, tx: &mpsc::UnboundedSe
         KeyCode::Left | KeyCode::Char('h') => {
             if app.page > 1 {
                 let page = app.page - 1;
-                request_page(app, page, tx);
+                request_page(app, page, tx, false);
             }
         }
         KeyCode::Right | KeyCode::Char('l') => {
             if app.page < app.total_pages.max(1) {
                 let page = app.page + 1;
-                request_page(app, page, tx);
+                request_page(app, page, tx, false);
             }
         }
         KeyCode::Char('p') => {
@@ -1361,6 +1408,23 @@ async fn handle_detail_key(app: &mut App, key: KeyEvent, tx: &mpsc::UnboundedSen
                             let (ok, msg) = match result {
                                 Ok(resp) if resp.status().is_success() => {
                                     (true, format!("magnet sent ({label})"))
+                                }
+                                Ok(resp) if resp.status().as_u16() == 409 => {
+                                    let detail = resp
+                                        .text()
+                                        .await
+                                        .ok()
+                                        .and_then(|b| {
+                                            serde_json::from_str::<serde_json::Value>(&b)
+                                                .ok()
+                                                .and_then(|v| {
+                                                    v.get("message")
+                                                        .and_then(|m| m.as_str())
+                                                        .map(str::to_string)
+                                                })
+                                        })
+                                        .unwrap_or_else(|| "already in queue".to_string());
+                                    (false, format!("already added — {detail} ({label})"))
                                 }
                                 Ok(resp) => (
                                     false,

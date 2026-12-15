@@ -338,14 +338,23 @@ pub fn contains_token(haystack: &str, needle: &str) -> bool {
     let mut start = 0;
     while let Some(pos) = haystack[start..].find(needle) {
         let abs = start + pos;
-        let before_ok = abs == 0 || !is_word_char(haystack[..abs].chars().next_back().unwrap());
+        let before_ok = abs == 0
+            || !haystack[..abs]
+                .chars()
+                .next_back()
+                .is_some_and(is_word_char);
         let after = abs + needle.len();
         let after_ok =
-            after >= haystack.len() || !is_word_char(haystack[after..].chars().next().unwrap());
+            after >= haystack.len() || !haystack[after..].chars().next().is_some_and(is_word_char);
         if before_ok && after_ok {
             return true;
         }
-        start = abs + 1;
+        let step = haystack[abs..]
+            .chars()
+            .next()
+            .map(char::len_utf8)
+            .unwrap_or(1);
+        start = abs + step;
         if start >= haystack.len() {
             break;
         }
@@ -404,5 +413,12 @@ mod tests {
     fn dd_audio_is_not_mistaken_for_size() {
         let i = analyse("Movie (2025) WEB-DL 1080p (DD+5.1 - 640Kbps & AAC 2.0) - 3.3GB");
         assert_eq!(i.size_bytes, Some(3_300_000_000));
+    }
+
+    #[test]
+    fn contains_token_handles_multibyte_boundaries() {
+        assert!(contains_token("𝒫 cam 𝒫", "cam"));
+        assert!(!contains_token("𝒫cam", "cam"));
+        assert!(contains_token("foo 𝒫 bar", "𝒫"));
     }
 }
